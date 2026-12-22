@@ -1,0 +1,3 @@
+# Allow non-root user access to Lenovo Legion / LOQ 24-zone RGB keyboard HID controller (ITE 048D)
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="048d", MODE="0666", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="17ef", MODE="0666", TAG+="uaccess"

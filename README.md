@@ -2,9 +2,10 @@
 ## Blazing-fast Tauri app using Rust + Next.js
 
 ![Logo](https://skillicons.dev/icons?i=tauri,rust,next)
+>> Vibe Coded
 
-
-
+> This fork simply adds a KID & PID fetcher that helps this program to function on almost any lenovo 24 zone rgb keyboards, tackling the issue of rebuilding the app from source
+> The linux app is under development and in prototype phase, try at your own risk.
 A lightweight, high-performance controller for managing 24 independent RGB zones. Designed for speed, flexibility, and smooth lighting effects.
 ## Features
 - 24 RGB zones with independent control

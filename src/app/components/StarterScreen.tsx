@@ -48,6 +48,9 @@ export default function StarterScreen() {
   const [vendorHex, setVendorHex] = useState("048D");
   const [productHex, setProductHex] = useState("C195");
   const [launchAtStartup, setLaunchAtStartup] = useState(true);
+  const [platform, setPlatform] = useState("windows");
+  const [needsUdevFix, setNeedsUdevFix] = useState(false);
+  const [fixingUdev, setFixingUdev] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{
     type: "info" | "success" | "error";
     text: string;
@@ -57,6 +60,7 @@ export default function StarterScreen() {
   useEffect(() => {
     (async () => {
       try {
+        invoke<string>("get_platform").then(setPlatform).catch(() => {});
         const s = await invoke<AppSettings>("get_settings");
         setSettings(s);
         if (typeof s.vendor_id === "number") {
@@ -174,10 +178,22 @@ export default function StarterScreen() {
             vendorId: updated.vendor_id,
             productId: updated.product_id,
           });
+          setNeedsUdevFix(false);
           setStatusMsg({ type: "success", text: msg });
         } catch (connErr) {
-          // Save succeeded even if device isn't currently plugged in; let user proceed
-          console.warn("Device connection warning:", connErr);
+          const errText = String(connErr);
+          const isPerm =
+            platform === "linux" &&
+            (errText.toLowerCase().includes("permission") ||
+              errText.toLowerCase().includes("access") ||
+              errText.toLowerCase().includes("udev"));
+          setNeedsUdevFix(isPerm);
+          setStatusMsg({
+            type: "error",
+            text: `${errText} — Fix the issue and click "Connect & Finish" again, or click "Skip" to continue offline.`,
+          });
+          setSettings(updated);
+          return;
         }
       }
 
@@ -187,6 +203,22 @@ export default function StarterScreen() {
       setStatusMsg({ type: "error", text: `Failed to save setup: ${err}` });
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function handleFixUdev() {
+    setFixingUdev(true);
+    try {
+      const res = await invoke<string>("install_linux_udev_rules");
+      setNeedsUdevFix(false);
+      setStatusMsg({ type: "success", text: res });
+    } catch (err) {
+      setStatusMsg({
+        type: "error",
+        text: `${err}. Run manually: sudo cp linux/99-lenovo-rgb-keyboard.rules /etc/udev/rules.d/ && sudo udevadm control --reload-rules && sudo udevadm trigger`,
+      });
+    } finally {
+      setFixingUdev(false);
     }
   }
 
@@ -297,7 +329,7 @@ export default function StarterScreen() {
 
             {statusMsg && (
               <div
-                className={`px-4 py-2.5 border text-[11px] font-mono flex items-center gap-2 ${
+                className={`px-4 py-2.5 border text-[11px] font-mono flex flex-col gap-2 ${
                   statusMsg.type === "success"
                     ? "border-emerald-900/70 bg-emerald-950/20 text-emerald-300"
                     : statusMsg.type === "error"
@@ -305,14 +337,28 @@ export default function StarterScreen() {
                     : "border-zinc-800 bg-zinc-900/40 text-zinc-300"
                 }`}
               >
-                {statusMsg.type === "success" ? (
-                  <CheckCircle2 size={14} className="shrink-0" />
-                ) : statusMsg.type === "error" ? (
-                  <AlertCircle size={14} className="shrink-0" />
-                ) : (
-                  <Usb size={14} className="shrink-0" />
+                <div className="flex items-center gap-2">
+                  {statusMsg.type === "success" ? (
+                    <CheckCircle2 size={14} className="shrink-0" />
+                  ) : statusMsg.type === "error" ? (
+                    <AlertCircle size={14} className="shrink-0" />
+                  ) : (
+                    <Usb size={14} className="shrink-0" />
+                  )}
+                  <span className="break-words">{statusMsg.text}</span>
+                </div>
+                {needsUdevFix && (
+                  <div className="flex items-center gap-3 pt-1">
+                    <button
+                      type="button"
+                      onClick={handleFixUdev}
+                      disabled={fixingUdev}
+                      className="px-3 py-1.5 bg-white text-black text-[10px] font-bold uppercase tracking-widest hover:bg-zinc-200 disabled:opacity-50 cursor-pointer"
+                    >
+                      {fixingUdev ? "Installing udev rules..." : "Fix Linux Permissions (udev)"}
+                    </button>
+                  </div>
                 )}
-                <span>{statusMsg.text}</span>
               </div>
             )}
 

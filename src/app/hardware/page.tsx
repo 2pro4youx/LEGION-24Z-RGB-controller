@@ -1,17 +1,68 @@
 "use client";
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/tauri';
 import { Cpu, Terminal } from 'lucide-react';
 
+interface ConnectionStatus {
+  connected: boolean;
+  vendor_id: number;
+  product_id: number;
+  backend: string;
+  error?: string | null;
+  permission_error: boolean;
+  prefer_libusb: boolean;
+}
+
 export default function Settings() {
-  const [vid, setVid] = useState("17ef");
-  const [pid, setPid] = useState("6124");
+  const [vid, setVid] = useState("048D");
+  const [pid, setPid] = useState("C195");
   const [status, setStatus] = useState<string | null>(null);
+  const [connStatus, setConnStatus] = useState<ConnectionStatus | null>(null);
+  const [platform, setPlatform] = useState<string>("windows");
+
+  useEffect(() => {
+    invoke<string>('get_platform').then(setPlatform).catch(() => {});
+    invoke<ConnectionStatus>('get_connection_status')
+      .then((st) => {
+        setConnStatus(st);
+        setVid(st.vendor_id.toString(16).toUpperCase().padStart(4, '0'));
+        setPid(st.product_id.toString(16).toUpperCase().padStart(4, '0'));
+      })
+      .catch(() => {});
+  }, []);
 
   const connect = async () => {
     try {
       const res: string = await invoke('connect_keyboard', { vidStr: vid, pidStr: pid });
       setStatus(`Success: ${res}`);
+      const st = await invoke<ConnectionStatus>('get_connection_status');
+      setConnStatus(st);
+    } catch (e) {
+      setStatus(`Error: ${String(e)}`);
+      const st = await invoke<ConnectionStatus>('get_connection_status').catch(() => null);
+      if (st) setConnStatus(st);
+    }
+  };
+
+  const toggleBackend = async () => {
+    if (!connStatus) return;
+    try {
+      const st = await invoke<ConnectionStatus>('set_usb_backend', {
+        preferLibusb: !connStatus.prefer_libusb,
+      });
+      setConnStatus(st);
+      setStatus(`Switched backend to ${st.backend} (${st.connected ? 'connected' : 'disconnected'})`);
+    } catch (e) {
+      setStatus(`Error: ${String(e)}`);
+    }
+  };
+
+  const fixLinuxPermissions = async () => {
+    try {
+      const res = await invoke<string>('install_linux_udev_rules');
+      setStatus(`Success: ${res}`);
+      const st = await invoke<ConnectionStatus>('get_connection_status');
+      setConnStatus(st);
     } catch (e) {
       setStatus(`Error: ${String(e)}`);
     }
@@ -81,14 +132,33 @@ export default function Settings() {
             </div>
 
             {/* Action Button */}
-            <div className="pt-8">
+            <div className="pt-8 flex flex-wrap items-center gap-6">
               <button 
                 onClick={connect}
-                className="group relative flex items-center gap-4 text-white uppercase text-[10px] font-bold tracking-[0.3em] transition-all hover:gap-6"
+                className="group relative flex items-center gap-4 text-white uppercase text-[10px] font-bold tracking-[0.3em] transition-all hover:gap-6 cursor-pointer"
               >
                 <span className="relative z-10">Initialize Interface</span>
                 <div className="h-[1px] w-12 bg-zinc-800 group-hover:w-20 group-hover:bg-white transition-all" />
               </button>
+
+              {platform === 'linux' && (
+                <>
+                  <button
+                    type="button"
+                    onClick={toggleBackend}
+                    className="px-4 py-2 border border-zinc-800 text-[10px] uppercase tracking-widest text-zinc-300 hover:border-zinc-500 hover:text-white transition-colors cursor-pointer"
+                  >
+                    Backend: {connStatus?.prefer_libusb ? 'libusb' : 'hidraw'} (Switch)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={fixLinuxPermissions}
+                    className="px-4 py-2 bg-white text-black text-[10px] font-bold uppercase tracking-widest hover:bg-zinc-200 transition-colors cursor-pointer"
+                  >
+                    Install Linux udev Rules
+                  </button>
+                </>
+              )}
             </div>
 
             {/* Minimal Console Output */}

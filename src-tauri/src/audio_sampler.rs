@@ -20,19 +20,40 @@ impl AudioSampler {
         let mut stream_lock = STREAM.lock().unwrap();
         if stream_lock.is_none() {
             let host = cpal::default_host();
-            // On Windows, we want the default output device for loopback
-            let device = host.default_output_device()
-                .ok_or_else(|| anyhow::anyhow!("No default output device found"))?;
+
+            #[cfg(target_os = "windows")]
+            let (device, config) = {
+                // On Windows WASAPI, default_output_device + build_input_stream performs loopback capture
+                let device = host
+                    .default_output_device()
+                    .ok_or_else(|| anyhow::anyhow!("No default output device found"))?;
+                let config = device.default_output_config()?;
+                (device, config)
+            };
+
+            #[cfg(not(target_os = "windows"))]
+            let (device, config) = {
+                // On Linux (ALSA/PulseAudio/PipeWire), look for a monitor/loopback input device first,
+                // then fall back to the default input device.
+                let monitor_device = host.input_devices().ok().and_then(|mut devs| {
+                    devs.find(|d| {
+                        let name = d.name().unwrap_or_default().to_lowercase();
+                        name.contains("monitor") || name.contains("loopback")
+                    })
+                });
+                let device = monitor_device
+                    .or_else(|| host.default_input_device())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "No audio input or monitor device found on Linux"
+                        )
+                    })?;
+                let config = device.default_input_config()?;
+                (device, config)
+            };
 
             let device_name = device.name().unwrap_or_else(|_| "Unknown".to_string());
             println!("Selected audio device for sparkle effect: {}", device_name);
-
-            // Verify if it's likely an output device (for loopback)
-            if device_name.to_lowercase().contains("microphone") || device_name.to_lowercase().contains("input") {
-                eprintln!("Warning: Default output device '{}' looks like an input device. Loopback might fail.", device_name);
-            }
-
-            let config = device.default_output_config()?;
             println!("Audio config: {:?}", config);
             
             let err_fn = |err| eprintln!("an error occurred on audio stream: {}", err);

@@ -8,8 +8,13 @@ pub static KEY_EVENTS: Lazy<Mutex<Vec<u32>>> = Lazy::new(|| Mutex::new(Vec::new(
 
 pub fn start_key_listener() {
     std::thread::spawn(|| {
-        if let Err(error) = listen(callback) {
-            println!("Error starting key listener: {:?}", error);
+        let res = std::panic::catch_unwind(|| {
+            if let Err(error) = listen(callback) {
+                eprintln!("Key listener unavailable (reactive typing effects disabled): {:?}", error);
+            }
+        });
+        if res.is_err() {
+            eprintln!("Key listener panicked (likely Wayland/X11 restriction); continuing without typing ripple.");
         }
     });
 }

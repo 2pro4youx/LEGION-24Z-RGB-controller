@@ -233,7 +233,11 @@ mod autostart {
     }
 
     pub fn enable_app_autostart() -> Result<(), Box<dyn std::error::Error>> {
-        let exe_path = env::current_exe()?;
+        // Prefer APPIMAGE path when running inside a Linux AppImage (current_exe points to temporary /tmp/.mount_*)
+        let exe_path = env::var_os("APPIMAGE")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(env::current_exe()?);
         let path = desktop_file_path()?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;

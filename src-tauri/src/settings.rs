@@ -38,6 +38,9 @@ pub struct AppSettings {
 
     #[serde(default = "default_launch_at_startup")]
     pub launch_at_startup: bool,
+
+    #[serde(default)]
+    pub prefer_libusb: bool,
 }
 
 impl Default for AppSettings {
@@ -54,6 +57,7 @@ impl Default for AppSettings {
             product_id: default_product_id(),
             has_completed_onboarding: default_has_completed_onboarding(),
             launch_at_startup: default_launch_at_startup(),
+            prefer_libusb: false,
         }
     }
 }

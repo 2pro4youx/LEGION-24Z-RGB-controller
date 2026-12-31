@@ -5,6 +5,8 @@
 use hidapi::{HidApi, HidDevice};
 
 use std::sync::{Arc, Mutex};
+#[cfg(target_os = "linux")]
+use std::time::Duration;
 
  // Using this to only send the frame data to the frontend for the keyboard widget
 
@@ -12,6 +14,17 @@ pub const DEFAULT_VID: u16 = 0x048D;
 pub const DEFAULT_PID: u16 = 0xC195;
 pub const NUM_ZONES: usize = 24;
 const PACKET_SIZE: usize = 65; // HID report size (64 + 1 for report ID)
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ConnectionStatus {
+    pub connected: bool,
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub backend: String,
+    pub error: Option<String>,
+    pub permission_error: bool,
+    pub prefer_libusb: bool,
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct HidDeviceSummary {
@@ -60,18 +73,77 @@ pub fn list_hid_devices() -> Result<Vec<HidDeviceSummary>, String> {
             vendor_hex: format!("{:04X}", vid),
             product_hex: format!("{:04X}", pid),
             manufacturer: if manufacturer.is_empty() {
-                "Unknown".to_string()
+                if vid == 0x048D {
+                    "ITE Tech. Inc.".to_string()
+                } else if vid == 0x17EF {
+                    "Lenovo".to_string()
+                } else {
+                    "Unknown".to_string()
+                }
             } else {
                 manufacturer
             },
             product_name: if product_name.is_empty() {
-                "HID Device".to_string()
+                if is_known_vendor {
+                    "ITE / Lenovo RGB Controller".to_string()
+                } else {
+                    "HID Device".to_string()
+                }
             } else {
                 product_name
             },
             interface_number: iface,
             is_recommended,
         });
+    }
+
+    // On Linux, also enumerate USB devices via rusb in case hidraw isn't bound or lacks metadata
+    #[cfg(target_os = "linux")]
+    if let Ok(usb_devices) = rusb::devices() {
+        for dev in usb_devices.iter() {
+            if let Ok(desc) = dev.device_descriptor() {
+                let vid = desc.vendor_id();
+                let pid = desc.product_id();
+                let is_known_vendor = vid == 0x048D || vid == 0x17EF;
+                let already_present = devices.iter().any(|d| d.vendor_id == vid && d.product_id == pid);
+                if is_known_vendor && !already_present && seen.insert((vid, pid, 1)) {
+                    let (manufacturer, product_name) = dev
+                        .open()
+                        .ok()
+                        .map(|handle| {
+                            let m = handle
+                                .read_manufacturer_string_ascii(&desc)
+                                .unwrap_or_default();
+                            let p = handle.read_product_string_ascii(&desc).unwrap_or_default();
+                            (m, p)
+                        })
+                        .unwrap_or_default();
+
+                    devices.push(HidDeviceSummary {
+                        vendor_id: vid,
+                        product_id: pid,
+                        vendor_hex: format!("{:04X}", vid),
+                        product_hex: format!("{:04X}", pid),
+                        manufacturer: if manufacturer.trim().is_empty() {
+                            if vid == 0x048D {
+                                "ITE Tech. Inc.".to_string()
+                            } else {
+                                "Lenovo".to_string()
+                            }
+                        } else {
+                            manufacturer.trim().to_string()
+                        },
+                        product_name: if product_name.trim().is_empty() {
+                            "USB RGB Controller".to_string()
+                        } else {
+                            product_name.trim().to_string()
+                        },
+                        interface_number: 1,
+                        is_recommended: true,
+                    });
+                }
+            }
+        }
     }
 
     devices.sort_by(|a, b| {
@@ -168,24 +240,49 @@ impl Color {
 }
 
 
+enum Transport {
+    Hid(HidDevice),
+    #[cfg(target_os = "linux")]
+    Usb {
+        handle: rusb::DeviceHandle<rusb::GlobalContext>,
+        interface: u8,
+    },
+}
+
+fn is_permission_error_msg(msg: &str) -> bool {
+    let lc = msg.to_lowercase();
+    lc.contains("permission denied")
+        || lc.contains("eacces")
+        || lc.contains("operation not permitted")
+        || lc.contains("access")
+}
+
 pub struct LedController {
-    device: Option<HidDevice>,
+    transport: Option<Transport>,
     frame_buffer: [Color; NUM_ZONES],
     ui_frame: Arc<Mutex<Vec<Color>>>, //frontend-visible frame
     brightness: f32, // global brightness (0.0 - 1.0), applied as final pass
     vendor_id: u16,
     product_id: u16,
+    backend_name: String,
+    last_error: Option<String>,
+    permission_error: bool,
+    prefer_libusb: bool,
 }
 
 impl LedController {
     pub fn new(ui_frame: Arc<Mutex<Vec<Color>>>) -> Self {
         LedController { 
-            device: None, 
+            transport: None, 
             frame_buffer: [Color::black(); NUM_ZONES],
             ui_frame,
             brightness: 1.0,
             vendor_id: DEFAULT_VID,
             product_id: DEFAULT_PID,
+            backend_name: "none".to_string(),
+            last_error: None,
+            permission_error: false,
+            prefer_libusb: false,
         }
         
     }
@@ -195,7 +292,10 @@ impl LedController {
         if self.vendor_id != vendor_id || self.product_id != product_id {
             self.vendor_id = vendor_id;
             self.product_id = product_id;
-            self.device = None;
+            self.transport = None;
+            self.backend_name = "none".to_string();
+            self.last_error = None;
+            self.permission_error = false;
         }
     }
 
@@ -203,46 +303,297 @@ impl LedController {
         (self.vendor_id, self.product_id)
     }
 
-    /// Connect to the RGB keyboard controller (interface 1)
-    pub fn connect(&mut self) -> Result<(), String> {
+    pub fn set_prefer_libusb(&mut self, prefer: bool) {
+        if self.prefer_libusb != prefer {
+            self.prefer_libusb = prefer;
+            self.transport = None;
+            self.backend_name = "none".to_string();
+        }
+    }
+
+    pub fn connection_status(&self) -> ConnectionStatus {
+        ConnectionStatus {
+            connected: self.transport.is_some(),
+            vendor_id: self.vendor_id,
+            product_id: self.product_id,
+            backend: self.backend_name.clone(),
+            error: self.last_error.clone(),
+            permission_error: self.permission_error,
+            prefer_libusb: self.prefer_libusb,
+        }
+    }
+
+    fn connect_hid(&mut self) -> Result<(), String> {
         let api = HidApi::new().map_err(|e| e.to_string())?;
         let mut last_open_err: Option<String> = None;
 
-        // Find device with interface 1 (RGB controller)
-        for device_info in api.device_list() {
-            if device_info.vendor_id() == self.vendor_id
-                && device_info.product_id() == self.product_id
-                && device_info.interface_number() == 1
-            {
-                match api.open_path(device_info.path()) {
-                    Ok(dev) => {
-                        self.device = Some(dev);
-                        return Ok(());
-                    }
-                    Err(e) => {
-                        last_open_err = Some(e.to_string());
-                    }
+        // Collect all matching HID device infos and rank them:
+        // interface 1 + vendor usage page (>= 0xFF00) first, then interface 1, then -1, then others.
+        let mut candidates: Vec<_> = api
+            .device_list()
+            .filter(|d| d.vendor_id() == self.vendor_id && d.product_id() == self.product_id)
+            .collect();
+
+        candidates.sort_by_key(|d| {
+            let iface = d.interface_number();
+            let vendor_page = d.usage_page() >= 0xFF00;
+            match (iface, vendor_page) {
+                (1, true) => 0,
+                (1, false) => 1,
+                (-1, true) => 2,
+                (-1, false) => 3,
+                (_, true) => 4,
+                _ => 5,
+            }
+        });
+
+        for device_info in candidates {
+            match api.open_path(device_info.path()) {
+                Ok(dev) => {
+                    self.transport = Some(Transport::Hid(dev));
+                    self.backend_name = if cfg!(target_os = "linux") {
+                        "hidraw".to_string()
+                    } else {
+                        "hidapi".to_string()
+                    };
+                    self.last_error = None;
+                    self.permission_error = false;
+                    return Ok(());
+                }
+                Err(e) => {
+                    last_open_err = Some(e.to_string());
                 }
             }
         }
 
         if let Some(err) = last_open_err {
-            #[cfg(target_os = "linux")]
-            return Err(format!(
-                "Found device {:04X}:{:04X} but failed to open ({}). On Linux, ensure a udev rule grants hidraw access.",
-                self.vendor_id, self.product_id, err
-            ));
-            #[cfg(not(target_os = "linux"))]
-            return Err(format!(
-                "Found device {:04X}:{:04X} but failed to open: {}",
-                self.vendor_id, self.product_id, err
-            ));
+            Err(err)
+        } else {
+            Err(format!(
+                "LED device {:04X}:{:04X} not found in HID list",
+                self.vendor_id, self.product_id
+            ))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn connect_usb_linux(&mut self) -> Result<(), String> {
+        let devices = rusb::devices().map_err(|e| format!("libusb init failed: {}", e))?;
+        let mut last_err: Option<String> = None;
+
+        for dev in devices.iter() {
+            let desc = match dev.device_descriptor() {
+                Ok(d) => d,
+                Err(_) => continue,
+            };
+            if desc.vendor_id() != self.vendor_id || desc.product_id() != self.product_id {
+                continue;
+            }
+
+            let mut target_iface: Option<u8> = None;
+            if let Ok(config) = dev.active_config_descriptor() {
+                // Prefer interface 1 (the Lenovo/ITE RGB lighting interface)
+                for iface in config.interfaces() {
+                    if iface.number() == 1 {
+                        target_iface = Some(1);
+                        break;
+                    }
+                }
+                // Fallback: pick any HID interface (class 3) that is not boot keyboard (protocol 1)
+                if target_iface.is_none() {
+                    for iface in config.interfaces() {
+                        for idesc in iface.descriptors() {
+                            if idesc.class_code() == 3 && idesc.protocol_code() != 1 {
+                                target_iface = Some(iface.number());
+                                break;
+                            }
+                        }
+                        if target_iface.is_some() {
+                            break;
+                        }
+                    }
+                }
+            }
+            let iface_num = target_iface.unwrap_or(1);
+
+            match dev.open() {
+                Ok(mut handle) => {
+                    let _ = handle.set_auto_detach_kernel_driver(true);
+                    match handle.claim_interface(iface_num) {
+                        Ok(()) => {
+                            self.transport = Some(Transport::Usb {
+                                handle,
+                                interface: iface_num,
+                            });
+                            self.backend_name = "libusb".to_string();
+                            self.last_error = None;
+                            self.permission_error = false;
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            last_err = Some(format!(
+                                "Failed to claim USB interface {}: {}",
+                                iface_num, e
+                            ));
+                        }
+                    }
+                }
+                Err(e) => {
+                    last_err = Some(format!("Failed to open USB device: {}", e));
+                }
+            }
         }
 
-        Err(format!(
-            "LED device {:04X}:{:04X} not found on interface 1",
-            self.vendor_id, self.product_id
-        ))
+        Err(last_err.unwrap_or_else(|| {
+            format!(
+                "USB device {:04X}:{:04X} not found via libusb",
+                self.vendor_id, self.product_id
+            )
+        }))
+    }
+
+    /// Connect to the RGB keyboard controller
+    pub fn connect(&mut self) -> Result<(), String> {
+        self.transport = None;
+        self.backend_name = "none".to_string();
+
+        #[cfg(target_os = "linux")]
+        if self.prefer_libusb {
+            match self.connect_usb_linux() {
+                Ok(()) => return Ok(()),
+                Err(usb_err) => {
+                    if let Ok(()) = self.connect_hid() {
+                        return Ok(());
+                    }
+                    self.permission_error = is_permission_error_msg(&usb_err);
+                    self.last_error = Some(usb_err.clone());
+                    return Err(usb_err);
+                }
+            }
+        }
+
+        match self.connect_hid() {
+            Ok(()) => Ok(()),
+            Err(hid_err) => {
+                #[cfg(target_os = "linux")]
+                {
+                    match self.connect_usb_linux() {
+                        Ok(()) => return Ok(()),
+                        Err(usb_err) => {
+                            let combined = if is_permission_error_msg(&hid_err)
+                                || is_permission_error_msg(&usb_err)
+                            {
+                                self.permission_error = true;
+                                format!(
+                                    "Permission denied for {:04X}:{:04X} (hidraw: {}; libusb: {}). Install udev rules to grant access.",
+                                    self.vendor_id, self.product_id, hid_err, usb_err
+                                )
+                            } else {
+                                self.permission_error = false;
+                                format!("{} (libusb fallback: {})", hid_err, usb_err)
+                            };
+                            self.last_error = Some(combined.clone());
+                            return Err(combined);
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    self.permission_error = is_permission_error_msg(&hid_err);
+                    self.last_error = Some(hid_err.clone());
+                    Err(hid_err)
+                }
+            }
+        }
+    }
+
+    /// Send a raw HID Feature Report buffer (first byte = Report ID)
+    fn send_feature_report_raw(&mut self, buf: &[u8]) -> Result<(), String> {
+        let hid_err: Option<String> = match self.transport.as_ref() {
+            None => return Err("Not connected".to_string()),
+            Some(Transport::Hid(dev)) => {
+                match dev.send_feature_report(buf) {
+                    Ok(()) => {
+                        self.last_error = None;
+                        return Ok(());
+                    }
+                    Err(e) => Some(e.to_string()),
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Some(Transport::Usb { handle, interface }) => {
+                let report_id = buf[0] as u16;
+                let request_type = rusb::request_type(
+                    rusb::Direction::Out,
+                    rusb::RequestType::Class,
+                    rusb::Recipient::Interface,
+                );
+                let w_value = 0x0300 | report_id; // 0x03 = Feature Report
+                match handle.write_control(
+                    request_type,
+                    0x09, // SET_REPORT
+                    w_value,
+                    *interface as u16,
+                    buf,
+                    Duration::from_millis(500),
+                ) {
+                    Ok(_) => {
+                        self.last_error = None;
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        let msg = format!("libusb SET_REPORT failed: {}", e);
+                        self.transport = None;
+                        self.backend_name = "none".to_string();
+                        self.permission_error = is_permission_error_msg(&msg);
+                        self.last_error = Some(msg.clone());
+                        return Err(msg);
+                    }
+                }
+            }
+        };
+
+        // If hidraw failed on Linux, automatically fall back to libusb and retry once
+        if let Some(err) = hid_err {
+            #[cfg(target_os = "linux")]
+            {
+                self.transport = None;
+                self.backend_name = "none".to_string();
+                if self.connect_usb_linux().is_ok() {
+                    if let Some(Transport::Usb { handle, interface }) = self.transport.as_ref() {
+                        let report_id = buf[0] as u16;
+                        let request_type = rusb::request_type(
+                            rusb::Direction::Out,
+                            rusb::RequestType::Class,
+                            rusb::Recipient::Interface,
+                        );
+                        if handle
+                            .write_control(
+                                request_type,
+                                0x09,
+                                0x0300 | report_id,
+                                *interface as u16,
+                                buf,
+                                Duration::from_millis(500),
+                            )
+                            .is_ok()
+                        {
+                            self.prefer_libusb = true;
+                            self.last_error = None;
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+
+            self.transport = None;
+            self.backend_name = "none".to_string();
+            self.permission_error = is_permission_error_msg(&err);
+            self.last_error = Some(err.clone());
+            return Err(err);
+        }
+
+        Ok(())
     }
 
     /// Set global brightness (0.0 - 1.0). This is applied only when writing to the device/UI frame.
@@ -257,12 +608,13 @@ impl LedController {
 
     /// Check if the controller is connected
     pub fn is_connected(&self) -> bool { 
-        self.device.is_some() 
+        self.transport.is_some() 
     }
 
     /// Disconnect from the device
     pub fn disconnect(&mut self) {
-        self.device = None;
+        self.transport = None;
+        self.backend_name = "none".to_string();
     }
 
     // ===================================================================
@@ -319,7 +671,9 @@ impl LedController {
             return Err(format!("Invalid zone range: {}-{}", start, end));
         }
         
-        let device = self.device.as_ref().ok_or("Not connected")?;
+        if !self.is_connected() {
+            return Err("Not connected".to_string());
+        }
 
         // Compute perceptually-scaled color for the device/UI (do NOT replace logical buffer)
         let scaled = color.perceptual_scale(self.brightness);
@@ -338,7 +692,7 @@ impl LedController {
         ];
         
         buf.resize(PACKET_SIZE, 0);
-        device.send_feature_report(&buf).map_err(|e| e.to_string())?;
+        self.send_feature_report_raw(&buf)?;
         
         // Update internal frame buffer (logical color) to keep state synchronized
         for i in start..=end {
@@ -375,8 +729,10 @@ impl LedController {
     /// * `zone_start` - Starting zone index (0, 8, or 16)
     /// * `colors` - Array of exactly 8 colors
     /// * `commit` - Set to true for the last packet to apply changes
-    fn send_zone_packet(&self, zone_start: u8, colors: &[Color; 8], commit: bool) -> Result<(), String> {
-        let device = self.device.as_ref().ok_or("Not connected")?;
+    fn send_zone_packet(&mut self, zone_start: u8, colors: &[Color; 8], commit: bool) -> Result<(), String> {
+        if !self.is_connected() {
+            return Err("Not connected".to_string());
+        }
         
         let mut buf = vec![
             0x04,                             // Command
@@ -399,14 +755,14 @@ impl LedController {
         }
         
         buf.resize(PACKET_SIZE, 0);
-        device.send_feature_report(&buf).map_err(|e| e.to_string())?;
+        self.send_feature_report_raw(&buf)?;
         Ok(())
     }
 
     /// Flush the frame buffer to the device using command 0x04
     /// Sends all 24 zones in 3 packets (8 zones each)
     /// The last packet has the commit flag set to apply changes
-    pub fn flush_buffered(&self) -> Result<(), String> {
+    pub fn flush_buffered(&mut self) -> Result<(), String> {
         // Prepare color arrays for each packet (logical colors)
         let mut colors_0_7 = [Color::black(); 8];
         let mut colors_8_15 = [Color::black(); 8];

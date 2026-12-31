@@ -44,7 +44,7 @@ pub enum ParameterValue {
 }
 
 pub fn get_available_presets() -> Vec<PresetMetadata> {
-    vec![PresetMetadata {
+    let mut presets = vec![PresetMetadata {
             name: "staticColor".to_string(),
             display_name: "Static Color".to_string(),
             description: "Set a static color from 16,581,375 gradients of color".to_string(),
@@ -607,7 +607,12 @@ pub fn get_available_presets() -> Vec<PresetMetadata> {
                 },
             ],
         },
-    ]
+    ];
+
+    #[cfg(not(target_os = "windows"))]
+    presets.retain(|p| p.name != "ambient" && p.name != "audio_sparkle_media");
+
+    presets
 }
 
 pub fn get_preset_metadata() -> Vec<PresetMetadata> {

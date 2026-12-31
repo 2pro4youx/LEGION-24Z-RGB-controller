@@ -166,14 +166,132 @@ fn set_device_ids(
         Ok(()) => {
             let _ = controller.flush_buffered();
             Ok(format!(
-                "Connected to device {:04X}:{:04X}",
-                vendor_id, product_id
+                "Connected to device {:04X}:{:04X} ({})",
+                vendor_id,
+                product_id,
+                controller.connection_status().backend
             ))
         }
         Err(e) => Err(format!(
             "Saved {:04X}:{:04X}, but connection failed: {}",
             vendor_id, product_id, e
         )),
+    }
+}
+
+#[tauri::command]
+fn connect_keyboard(
+    vid_str: String,
+    pid_str: String,
+    state: State<AppState>,
+) -> Result<String, String> {
+    let clean_vid = vid_str.trim().trim_start_matches("0x").trim_start_matches("0X");
+    let clean_pid = pid_str.trim().trim_start_matches("0x").trim_start_matches("0X");
+    let vid = u16::from_str_radix(clean_vid, 16)
+        .map_err(|_| format!("Invalid hex Vendor ID: '{}'", vid_str))?;
+    let pid = u16::from_str_radix(clean_pid, 16)
+        .map_err(|_| format!("Invalid hex Product ID: '{}'", pid_str))?;
+    set_device_ids(vid, pid, state)
+}
+
+#[tauri::command]
+fn get_connection_status(state: State<AppState>) -> led_driver::ConnectionStatus {
+    state.controller.lock().unwrap().connection_status()
+}
+
+#[tauri::command]
+fn reconnect_keyboard(state: State<AppState>) -> Result<led_driver::ConnectionStatus, String> {
+    let mut controller = state.controller.lock().unwrap();
+    let res = controller.connect();
+    if res.is_ok() {
+        let _ = controller.flush_buffered();
+    }
+    let status = controller.connection_status();
+    match res {
+        Ok(()) => Ok(status),
+        Err(e) => Err(e),
+    }
+}
+
+#[tauri::command]
+fn set_usb_backend(
+    prefer_libusb: bool,
+    state: State<AppState>,
+) -> Result<led_driver::ConnectionStatus, String> {
+    let mut s = settings::load_settings().map_err(|e| e.to_string())?;
+    s.prefer_libusb = prefer_libusb;
+    settings::save_settings(&s).map_err(|e| e.to_string())?;
+
+    let mut controller = state.controller.lock().unwrap();
+    controller.set_prefer_libusb(prefer_libusb);
+    let res = controller.connect();
+    if res.is_ok() {
+        let _ = controller.flush_buffered();
+    }
+    let status = controller.connection_status();
+    match res {
+        Ok(()) => Ok(status),
+        Err(e) => Err(e),
+    }
+}
+
+#[tauri::command]
+fn install_linux_udev_rules(state: State<AppState>) -> Result<String, String> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = state;
+        return Err("udev rules are only applicable on Linux".to_string());
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let (vid, pid) = state.controller.lock().unwrap().get_device_ids();
+        let rules = format!(
+            "# Lenovo Legion / LOQ 24-zone RGB keyboard access\n\
+             SUBSYSTEM==\"hidraw\", ATTRS{{idVendor}}==\"048d\", MODE=\"0666\", TAG+=\"uaccess\"\n\
+             SUBSYSTEM==\"usb\", ATTR{{idVendor}}==\"048d\", MODE=\"0666\", TAG+=\"uaccess\"\n\
+             SUBSYSTEM==\"hidraw\", ATTRS{{idVendor}}==\"17ef\", MODE=\"0666\", TAG+=\"uaccess\"\n\
+             SUBSYSTEM==\"usb\", ATTR{{idVendor}}==\"17ef\", MODE=\"0666\", TAG+=\"uaccess\"\n\
+             SUBSYSTEM==\"hidraw\", ATTRS{{idVendor}}==\"{vid:04x}\", ATTRS{{idProduct}}==\"{pid:04x}\", MODE=\"0666\", TAG+=\"uaccess\"\n\
+             SUBSYSTEM==\"usb\", ATTR{{idVendor}}==\"{vid:04x}\", ATTR{{idProduct}}==\"{pid:04x}\", MODE=\"0666\", TAG+=\"uaccess\"\n"
+        );
+
+        let tmp_path = std::env::temp_dir().join("99-lenovo-rgb-keyboard.rules");
+        std::fs::write(&tmp_path, rules).map_err(|e| format!("Failed to write temp rules: {}", e))?;
+
+        let cmd = format!(
+            "cp '{}' /etc/udev/rules.d/99-lenovo-rgb-keyboard.rules && chmod 644 /etc/udev/rules.d/99-lenovo-rgb-keyboard.rules && udevadm control --reload-rules && udevadm trigger",
+            tmp_path.display()
+        );
+
+        let output = std::process::Command::new("pkexec")
+            .args(["sh", "-c", &cmd])
+            .output()
+            .map_err(|e| format!("Failed to launch pkexec (run the sudo command manually): {}", e))?;
+
+        let _ = std::fs::remove_file(&tmp_path);
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("pkexec failed: {}", stderr.trim()));
+        }
+
+        // Give udev a moment to apply node permissions, then reconnect
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let mut controller = state.controller.lock().unwrap();
+        match controller.connect() {
+            Ok(()) => {
+                let _ = controller.flush_buffered();
+                Ok(format!(
+                    "udev rules installed and connected ({})",
+                    controller.connection_status().backend
+                ))
+            }
+            Err(e) => Ok(format!(
+                "udev rules installed. If connection still fails ({}), unplug/re-login or reboot.",
+                e
+            )),
+        }
     }
 }
 
@@ -761,6 +879,8 @@ fn run_universal_effect_loop(app_handle: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         let start_time = std::time::Instant::now();
         let mut last_update = std::time::Instant::now();
+        let mut reconnect_ticks: u32 = 0;
+        let mut last_emitted_status: Option<(bool, String, Option<String>)> = None;
 
         loop {
             let state = app_handle.state::<AppState>();
@@ -768,6 +888,17 @@ fn run_universal_effect_loop(app_handle: tauri::AppHandle) {
             if !state.should_run_effect.load(Ordering::Relaxed) {
                 tokio::time::sleep(Duration::from_millis(16)).await;
                 continue;
+            }
+
+            // Periodically retry connecting if device is disconnected (~every 2 seconds)
+            reconnect_ticks = reconnect_ticks.wrapping_add(1);
+            if reconnect_ticks % 50 == 0 {
+                let mut controller = state.controller.lock().unwrap();
+                if !controller.is_connected() {
+                    if controller.connect().is_ok() {
+                        let _ = controller.flush_buffered();
+                    }
+                }
             }
 
             // Update current effect if one exists
@@ -780,19 +911,26 @@ fn run_universal_effect_loop(app_handle: tauri::AppHandle) {
                     last_update = now;
 
                     let mut controller = state.controller.lock().unwrap();
-                    // if(effect.is_static){
-                    //     continue;
-                    // }else{
                     effect.update(&mut controller, time, delta);
-                    //}
                 }
             }
 
-            // Copy current frame buffer from controller to the frontend UI frame
-            {
+            // Copy current frame buffer from controller to the frontend UI frame & check connection status
+            let status_snapshot = {
                 let controller = state.controller.lock().unwrap();
                 let current_frame = controller.get_buffer_vec();
                 *state.ui_frame.lock().unwrap() = current_frame;
+                controller.connection_status()
+            };
+
+            let status_key = (
+                status_snapshot.connected,
+                status_snapshot.backend.clone(),
+                status_snapshot.error.clone(),
+            );
+            if last_emitted_status.as_ref() != Some(&status_key) {
+                last_emitted_status = Some(status_key);
+                let _ = app_handle.emit_all("connection-status", &status_snapshot);
             }
 
             // Emit the frame data to the frontend
@@ -872,6 +1010,11 @@ fn main() {
             set_app_autostart,
             scan_hid_devices,
             set_device_ids,
+            connect_keyboard,
+            get_connection_status,
+            reconnect_keyboard,
+            set_usb_backend,
+            install_linux_udev_rules,
             set_brightness,
             get_frame,
             //test_set_red,
@@ -963,6 +1106,7 @@ fn main() {
             {
                 let mut controller = state.controller.lock().unwrap();
                 controller.set_device_ids(settings.vendor_id, settings.product_id);
+                controller.set_prefer_libusb(settings.prefer_libusb);
                 let _ = controller.connect();
 
                 // apply persisted brightness immediately so UI/device match on launch

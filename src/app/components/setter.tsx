@@ -1,5 +1,6 @@
 "use client";
 import { invoke } from '@tauri-apps/api/tauri';
+import { listen } from '@tauri-apps/api/event';
 import { useState, useEffect, useRef } from 'react';
 
 // ... (Interfaces remain untouched)
@@ -8,14 +9,37 @@ interface ParameterType { type: string; [key: string]: any; }
 interface PresetMetadata { name: string; display_name: string; description: string; parameters: ParameterConfig[]; }
 interface ParameterValue { type: string; value: number | { r: number; g: number; b: number }; }
 interface PresetConfig { name: string; parameters: { [key: string]: ParameterValue }; }
+interface ConnectionStatus {
+  connected: boolean;
+  vendor_id: number;
+  product_id: number;
+  backend: string;
+  error?: string | null;
+  permission_error: boolean;
+  prefer_libusb: boolean;
+}
 
 export default function PresetControls() {
   const [presets, setPresets] = useState<PresetMetadata[]>([]);
   const [currentPreset, setCurrentPreset] = useState<string>('');
   const [parameterValues, setParameterValues] = useState<{ [key: string]: any }>({});
   const [loading, setLoading] = useState(true);
+  const [connStatus, setConnStatus] = useState<ConnectionStatus | null>(null);
+  const [platform, setPlatform] = useState<string>('windows');
+  const [presetError, setPresetError] = useState<string | null>(null);
+  const [actionMsg, setActionMsg] = useState<string | null>(null);
 
-  useEffect(() => { loadPresets(); }, []);
+  useEffect(() => {
+    loadPresets();
+    invoke<string>('get_platform').then(setPlatform).catch(() => {});
+    invoke<ConnectionStatus>('get_connection_status').then(setConnStatus).catch(() => {});
+    const unlistenPromise = listen<ConnectionStatus>('connection-status', (event) => {
+      setConnStatus(event.payload);
+    });
+    return () => {
+      unlistenPromise.then((unlisten) => unlisten());
+    };
+  }, []);
 
   // --- persistence keys --------------------------------------------------
   const LS_PRESET_KEY = 'loq.currentPreset';
@@ -117,7 +141,13 @@ export default function PresetControls() {
       if (typeof value === 'number') config.parameters[key] = { type: 'Float', value };
       else if (typeof value === 'object' && 'r' in value) config.parameters[key] = { type: 'Color', value };
     });
-    try { await invoke('set_preset', { presetName, parameters: config.parameters }); } catch (error) { console.error(error); }
+    try {
+      setPresetError(null);
+      await invoke('set_preset', { presetName, parameters: config.parameters });
+    } catch (error) {
+      console.error(error);
+      setPresetError(String(error));
+    }
   };
 
   const updateParameter = async (paramName: string, value: any) => {
@@ -227,15 +257,91 @@ export default function PresetControls() {
           </div>
         </div>
 
-        <div className="mt-auto pt-8">
+        <div className="mt-auto pt-8 space-y-3">
            <div className="h-px w-full bg-zinc-900" />
-           <p className="text-[8px] uppercase tracking-widest text-zinc-800 mt-4 font-mono">Status: Connected</p>
+           <div className="flex items-center gap-2 mt-4">
+             <span className={`w-1.5 h-1.5 rounded-full ${connStatus?.connected ? 'bg-emerald-500' : 'bg-red-500'}`} />
+             <p className="text-[9px] uppercase tracking-widest text-zinc-500 font-mono">
+               {connStatus?.connected
+                 ? `Connected (${connStatus.backend})`
+                 : 'Disconnected'}
+             </p>
+           </div>
+           {connStatus && !connStatus.connected && (
+             <div className="space-y-2 pt-1">
+               <p className="text-[10px] font-mono text-red-400/90 break-words leading-relaxed">
+                 {connStatus.error || `Device ${connStatus.vendor_id.toString(16).toUpperCase().padStart(4, '0')}:${connStatus.product_id.toString(16).toUpperCase().padStart(4, '0')} not connected`}
+               </p>
+               <div className="flex flex-wrap gap-2">
+                 <button
+                   type="button"
+                   onClick={async () => {
+                     setActionMsg('Reconnecting...');
+                     try {
+                       const st = await invoke<ConnectionStatus>('reconnect_keyboard');
+                       setConnStatus(st);
+                       setActionMsg(null);
+                     } catch (e) {
+                       setActionMsg(String(e));
+                     }
+                   }}
+                   className="px-2.5 py-1 border border-zinc-700 text-[9px] uppercase tracking-widest text-zinc-200 hover:bg-white hover:text-black transition-colors cursor-pointer"
+                 >
+                   Retry
+                 </button>
+                 {platform === 'linux' && connStatus.permission_error && (
+                   <button
+                     type="button"
+                     onClick={async () => {
+                       setActionMsg('Installing udev rules...');
+                       try {
+                         const msg = await invoke<string>('install_linux_udev_rules');
+                         setActionMsg(msg);
+                         const st = await invoke<ConnectionStatus>('get_connection_status');
+                         setConnStatus(st);
+                       } catch (e) {
+                         setActionMsg(String(e));
+                       }
+                     }}
+                     className="px-2.5 py-1 bg-white text-black text-[9px] font-bold uppercase tracking-widest hover:bg-zinc-200 transition-colors cursor-pointer"
+                   >
+                     Fix udev
+                   </button>
+                 )}
+               </div>
+             </div>
+           )}
+           {platform === 'linux' && connStatus && (
+             <button
+               type="button"
+               onClick={async () => {
+                 try {
+                   const st = await invoke<ConnectionStatus>('set_usb_backend', { preferLibusb: !connStatus.prefer_libusb });
+                   setConnStatus(st);
+                   setActionMsg(`Switched to ${st.backend}`);
+                 } catch (e) {
+                   setActionMsg(String(e));
+                 }
+               }}
+               className="text-[9px] font-mono text-zinc-600 hover:text-zinc-300 underline cursor-pointer block"
+             >
+               {connStatus.prefer_libusb ? 'Use hidraw backend' : 'Try libusb backend'}
+             </button>
+           )}
+           {actionMsg && (
+             <p className="text-[9px] font-mono text-zinc-500 break-words">{actionMsg}</p>
+           )}
         </div>
       </div>
 
       {/* RIGHT: ADJUSTMENTS (WORKSPACE) */}
       <div className="flex-1 overflow-y-auto px-10 md:px-20 py-16">
         <div className="max-w-2xl">
+          {presetError && (
+            <div className="mb-6 px-4 py-3 border border-red-900/70 bg-red-950/20 text-red-300 text-xs font-mono">
+              {presetError}
+            </div>
+          )}
           {currentPresetData ? (
             <div className="space-y-16">
               <header className="space-y-2">
